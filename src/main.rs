@@ -1,11 +1,24 @@
-use aws_lambda_events::apigw::{
-    ApiGatewayV2httpRequest, ApiGatewayV2httpRequestContext,
-    ApiGatewayV2httpRequestContextHttpDescription, ApiGatewayV2httpResponse,
+use std::{
+    convert::TryFrom,
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use aws_lambda_events::{
+    apigw::{ApiGatewayProxyResponse, ApiGatewayV2httpResponse},
+    encodings::Body as LambdaBody,
 };
 use base64::Engine as _;
+use bytes::Buf as _;
 use chrono::Utc;
 use clap::Parser as _;
-use futures::stream::TryStreamExt as _;
+use hyper::{
+    body::{Body as _, Incoming},
+    service::service_fn,
+};
+use serde::Serialize;
+use tokio::net::TcpListener;
 
 #[derive(Debug, clap::Parser)]
 struct Opt {
@@ -15,6 +28,154 @@ struct Opt {
     /// Target root URL of RIE
     #[clap(short, long, env, default_value = "http://localhost:9000")]
     target_url: String,
+    /// Lambda response payload type returned by the upstream function
+    #[clap(long, env, value_enum, default_value_t = ResponseType::Auto)]
+    response_type: ResponseType,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum ResponseType {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "proxy", alias = "v1")]
+    Proxy,
+    #[value(name = "v2", alias = "http-api-v2")]
+    V2,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiGatewayV2RequestPayload {
+    version: String,
+    route_key: String,
+    raw_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_query_string: Option<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    headers: HashMap<String, String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    query_string_parameters: HashMap<String, String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    path_parameters: HashMap<String, String>,
+    request_context: ApiGatewayV2RequestContextPayload,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    stage_variables: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    is_base64_encoded: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiGatewayV2RequestContextPayload {
+    route_key: String,
+    account_id: String,
+    stage: String,
+    request_id: String,
+    #[serde(rename = "apiId")]
+    api_id: String,
+    domain_name: String,
+    domain_prefix: String,
+    time: String,
+    time_epoch: i64,
+    http: ApiGatewayV2RequestContextHttpPayload,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiGatewayV2RequestContextHttpPayload {
+    method: String,
+    path: String,
+    protocol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
+}
+
+struct TokioIo<T> {
+    inner: T,
+}
+
+struct NormalizedLambdaResponse {
+    status_code: i64,
+    headers: hyper::HeaderMap,
+    multi_value_headers: hyper::HeaderMap,
+    body: Option<LambdaBody>,
+    is_base64_encoded: bool,
+    cookies: Vec<String>,
+}
+
+impl<T> TokioIo<T> {
+    fn new(inner: T) -> Self {
+        Self { inner }
+    }
+}
+
+impl<T> hyper::rt::Read for TokioIo<T>
+where
+    T: tokio::io::AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        let filled = {
+            let mut read_buf = unsafe { tokio::io::ReadBuf::uninit(buf.as_mut()) };
+
+            match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.inner), cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => read_buf.filled().len(),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        };
+
+        unsafe {
+            buf.advance(filled);
+        }
+
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T> hyper::rt::Write for TokioIo<T>
+where
+    T: tokio::io::AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        tokio::io::AsyncWrite::is_write_vectored(&self.inner)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.inner), cx, bufs)
+    }
 }
 
 #[tokio::main]
@@ -26,96 +187,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .from_env_lossy(),
         )
         .init();
-    let Opt { bind, target_url } = Opt::parse();
+    let Opt {
+        bind,
+        target_url,
+        response_type,
+    } = Opt::parse();
 
-    let make_service = hyper::service::make_service_fn(move |_| {
-        let target_url = target_url.clone();
-        async {
-            Ok::<_, std::convert::Infallible>(hyper::service::service_fn(move |r| {
-                handle(target_url.clone(), r)
-            }))
-        }
-    });
-    let server = if let Some(listener) = listenfd::ListenFd::from_env().take_tcp_listener(0)? {
-        tracing::info!("Listen {}", listener.local_addr()?);
-        hyper::server::Server::from_tcp(listener)?
-    } else {
-        let addr = bind.parse()?;
+    let listener = if let Some(listener) = listenfd::ListenFd::from_env().take_tcp_listener(0)? {
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
         tracing::info!("Listen {}", addr);
-        hyper::server::Server::bind(&addr)
+        TcpListener::from_std(listener)?
+    } else {
+        let listener = TcpListener::bind(&bind).await?;
+        tracing::info!("Listen {}", listener.local_addr()?);
+        listener
+    };
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Shutting down...");
+                break;
+            }
+            accept_result = listener.accept() => {
+                let (stream, remote_addr) = accept_result?;
+                let target_url = target_url.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request| {
+                        handle(
+                            target_url.clone(),
+                            response_type,
+                            Some(remote_addr.ip().to_string()),
+                            request,
+                        )
+                    });
+
+                    if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                    {
+                        tracing::error!("Failed to serve connection: {error}");
+                    }
+                });
+            }
+        }
     }
-    .serve(make_service)
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("Shutting down...");
-    });
-    server.await?;
+
     Ok(())
 }
 
 async fn handle(
     target_url: String,
-    request: hyper::Request<hyper::Body>,
-) -> Result<hyper::Response<hyper::Body>, anyhow::Error> {
-    let query_string_parameters = if request.uri().query().is_some() {
-        let u = url::Url::parse(&format!("{}", request.uri()))?;
-        let mut params = std::collections::HashMap::new();
-        for (k, v) in u.query_pairs() {
-            params.insert(k.into_owned(), v.into_owned());
-        }
-        params
-    } else {
-        std::collections::HashMap::new()
-    };
+    response_type: ResponseType,
+    source_ip: Option<String>,
+    request: hyper::Request<Incoming>,
+) -> Result<hyper::Response<LambdaBody>, anyhow::Error> {
     let method = request.method().clone();
     let uri = request.uri().clone();
     let protocol = request.version();
     let headers = request.headers().clone();
+    let query_string_parameters = uri
+        .query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
 
-    let body = request
-        .into_body()
-        .map_ok(|b| bytes::BytesMut::from(&b[..]))
-        .try_concat()
-        .await?;
+    let body = collect_body(request.into_body()).await?;
 
     let datetime = Utc::now();
+    let user_agent = headers
+        .get(hyper::header::USER_AGENT)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
 
-    let payload = ApiGatewayV2httpRequest {
-        version: Some("2.0".to_owned()),
-        kind: None,
-        authorization_token: None,
-        http_method: method.clone(),
-        identity_source: None,
-        method_arn: None,
-        resource: None,
-        route_key: None,
-        raw_path: Some(uri.path().to_owned()),
-        raw_query_string: uri.query().map(|s| s.to_owned()),
-        cookies: None,
-        headers: headers.clone(),
-        query_string_parameters: query_string_parameters.into(),
-        path_parameters: std::collections::HashMap::new(),
-        request_context: ApiGatewayV2httpRequestContext {
-            route_key: Some("$default".to_owned()),
-            account_id: Some(String::new()),
-            stage: Some("$default".to_owned()),
-            request_id: Some(String::new()),
-            authorizer: None,
-            apiid: Some(String::new()),
-            domain_name: Some(String::new()),
-            domain_prefix: Some(String::new()),
-            http: ApiGatewayV2httpRequestContextHttpDescription {
-                method,
-                path: Some(uri.path().to_owned()),
-                protocol: Some(format!("{:?}", protocol)),
-                source_ip: None,
-                user_agent: None,
-            },
-            authentication: None,
-            time: Some(datetime.format("%d/%b/%Y:%T %z").to_string()),
+    let payload = ApiGatewayV2RequestPayload {
+        version: "2.0".to_owned(),
+        route_key: "$default".to_owned(),
+        raw_path: uri.path().to_owned(),
+        raw_query_string: uri.query().map(str::to_owned),
+        headers: flatten_headers(&headers),
+        query_string_parameters,
+        path_parameters: HashMap::new(),
+        request_context: ApiGatewayV2RequestContextPayload {
+            route_key: "$default".to_owned(),
+            account_id: String::new(),
+            stage: "$default".to_owned(),
+            request_id: String::new(),
+            api_id: String::new(),
+            domain_name: String::new(),
+            domain_prefix: String::new(),
+            time: datetime.format("%d/%b/%Y:%T %z").to_string(),
             time_epoch: datetime.timestamp_millis(),
+            http: ApiGatewayV2RequestContextHttpPayload {
+                method: method.as_str().to_owned(),
+                path: uri.path().to_owned(),
+                protocol: format!("{protocol:?}"),
+                source_ip,
+                user_agent,
+            },
         },
-        stage_variables: std::collections::HashMap::new(),
+        stage_variables: HashMap::new(),
         body: if body.is_empty() {
             None
         } else {
@@ -130,7 +304,7 @@ async fn handle(
     );
 
     let resp = reqwest::Client::new()
-        .post(&format!(
+        .post(format!(
             "{}/2015-03-31/functions/function/invocations",
             target_url
         ))
@@ -138,38 +312,175 @@ async fn handle(
         .send()
         .await?;
 
-    let lambda_response: ApiGatewayV2httpResponse = resp.json().await.map_err(|e| {
-        tracing::error!("{e}");
-        e
-    })?;
-    tracing::info!("Received upstream response: {:?}", lambda_response);
+    let lambda_response = decode_lambda_response(response_type, resp).await?;
 
-    let status = hyper::StatusCode::from_u16(lambda_response.status_code as u16)?;
+    let status = hyper::StatusCode::from_u16(u16::try_from(lambda_response.status_code)?)?;
     let mut builder = hyper::Response::builder().status(status);
-    let headers = builder.headers_mut().unwrap();
-    *headers = lambda_response.headers;
+    let response_headers = builder.headers_mut().unwrap();
+    extend_headers(response_headers, &lambda_response.headers);
+    extend_headers(response_headers, &lambda_response.multi_value_headers);
+    append_cookies(response_headers, &lambda_response.cookies)?;
 
-    let body: Vec<u8> = if let Some(body) = lambda_response.body {
-        body.as_ref().into()
-    } else {
-        Vec::new()
-    };
-
-    if lambda_response.is_base64_encoded {
-        match base64::engine::general_purpose::STANDARD.decode(&body) {
-            Ok(decoded_bytes) => {
-                // Use the decoded bytes as needed
-                Ok(builder.body(hyper::Body::from(decoded_bytes))?)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Lambda response signaled it was base64, but could not decode it: {}",
-                    e
-                );
-                Ok(builder.body(hyper::Body::from(body))?)
+    let body = match lambda_response.body {
+        Some(body) if lambda_response.is_base64_encoded => {
+            match base64::engine::general_purpose::STANDARD.decode(body.as_ref()) {
+                Ok(decoded_bytes) => LambdaBody::from(decoded_bytes),
+                Err(error) => {
+                    tracing::warn!(
+                        "Lambda response signaled it was base64, but could not decode it: {}",
+                        error
+                    );
+                    body
+                }
             }
         }
+        Some(body) => body,
+        None => LambdaBody::Empty,
+    };
+
+    Ok(builder.body(body)?)
+}
+
+async fn decode_lambda_response(
+    response_type: ResponseType,
+    response: reqwest::Response,
+) -> Result<NormalizedLambdaResponse, anyhow::Error> {
+    let payload = response.bytes().await?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload).map_err(|error| {
+        tracing::error!("Failed to parse upstream response as JSON: {error:?}");
+        error
+    })?;
+
+    let response_type = match response_type {
+        ResponseType::Auto => detect_response_type(&payload),
+        response_type => response_type,
+    };
+    tracing::info!("Decoding upstream response as {:?}", response_type);
+
+    match response_type {
+        ResponseType::Proxy => {
+            let response: ApiGatewayProxyResponse =
+                serde_json::from_value(payload).map_err(|error| {
+                    tracing::error!("Failed to decode upstream proxy response: {error:?}");
+                    error
+                })?;
+            tracing::info!("Received upstream proxy response: {:?}", response);
+
+            Ok(NormalizedLambdaResponse {
+                status_code: response.status_code,
+                headers: response.headers,
+                multi_value_headers: response.multi_value_headers,
+                body: response.body,
+                is_base64_encoded: response.is_base64_encoded,
+                cookies: Vec::new(),
+            })
+        }
+        ResponseType::V2 => {
+            let response: ApiGatewayV2httpResponse =
+                serde_json::from_value(payload).map_err(|error| {
+                    tracing::error!("Failed to decode upstream v2 response: {error:?}");
+                    error
+                })?;
+            tracing::info!("Received upstream v2 response: {:?}", response);
+
+            Ok(NormalizedLambdaResponse {
+                status_code: response.status_code,
+                headers: response.headers,
+                multi_value_headers: response.multi_value_headers,
+                body: response.body,
+                is_base64_encoded: response.is_base64_encoded,
+                cookies: response.cookies,
+            })
+        }
+        ResponseType::Auto => unreachable!("auto mode is resolved before decoding"),
+    }
+}
+
+async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, anyhow::Error> {
+    let mut collected = Vec::new();
+
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame?;
+        if let Ok(mut data) = frame.into_data() {
+            let chunk = data.copy_to_bytes(data.remaining());
+            collected.extend_from_slice(chunk.as_ref());
+        }
+    }
+
+    Ok(collected)
+}
+
+fn flatten_headers(headers: &hyper::HeaderMap) -> HashMap<String, String> {
+    let mut flattened = HashMap::new();
+
+    for (name, value) in headers {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        flattened
+            .entry(name.as_str().to_owned())
+            .and_modify(|existing: &mut String| {
+                existing.push(',');
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+
+    flattened
+}
+
+fn detect_response_type(payload: &serde_json::Value) -> ResponseType {
+    if payload
+        .as_object()
+        .is_some_and(|object| object.contains_key("cookies"))
+    {
+        ResponseType::V2
     } else {
-        Ok(builder.body(hyper::Body::from(body))?)
+        ResponseType::Proxy
+    }
+}
+
+fn extend_headers(target: &mut hyper::HeaderMap, source: &hyper::HeaderMap) {
+    for (name, value) in source {
+        target.append(name, value.clone());
+    }
+}
+
+fn append_cookies(headers: &mut hyper::HeaderMap, cookies: &[String]) -> Result<(), anyhow::Error> {
+    for cookie in cookies {
+        headers.append(hyper::header::SET_COOKIE, cookie.parse()?);
+    }
+
+    Ok(())
+}
+
+type HashMap<K, V> = std::collections::HashMap<K, V>;
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_response_type, ResponseType};
+
+    #[test]
+    fn auto_detects_v2_responses_from_cookies_field() {
+        let payload = serde_json::json!({
+            "statusCode": 200,
+            "headers": {},
+            "body": "ok",
+            "cookies": [],
+        });
+
+        assert!(matches!(detect_response_type(&payload), ResponseType::V2));
+    }
+
+    #[test]
+    fn auto_detects_proxy_responses_without_cookies_field() {
+        let payload = serde_json::json!({
+            "statusCode": 200,
+            "headers": {},
+            "body": "ok",
+        });
+
+        assert!(matches!(
+            detect_response_type(&payload),
+            ResponseType::Proxy
+        ));
     }
 }
