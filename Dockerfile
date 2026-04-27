@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/rust:1.74-alpine as builder
+FROM public.ecr.aws/docker/library/rust:1.95-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 
@@ -12,7 +12,7 @@ RUN cargo build --release --locked --frozen
 
 FROM public.ecr.aws/docker/library/alpine:latest
 
-ENV BIND 0.0.0.0:8080
+ENV BIND=0.0.0.0:8080
 
 EXPOSE 8080
 
